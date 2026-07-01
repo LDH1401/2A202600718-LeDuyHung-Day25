@@ -77,6 +77,87 @@ def recommend_tier(hours_per_day: float, interruptible: bool, reserved_discount:
     return "on_demand"
 
 
+# --- Your Turn extensions -------------------------------------------------
+
+# Per-GPU-type per-hour spot reclaim probability (Ext 1). Flagship datacenter
+# GPUs (H100/H200/B200) are scarcer -> providers reclaim them less; commodity
+# inference cards (A10G/L4) are churned far more aggressively.
+SPOT_INTERRUPT_RATE = {
+    "H100": 0.03, "H200": 0.03, "B200": 0.02,
+    "A100": 0.05, "MI300X": 0.05,
+    "A10G": 0.10, "L4": 0.12,
+}
+
+
+def recommend_tier_v2(
+    hours_per_day: float,
+    interruptible: bool,
+    job_days: float = 30,
+    gpu_type: str | None = None,
+    reserved_1yr_discount: float = 0.20,
+    reserved_3yr_discount: float = 0.45,
+    interrupt_rate: float | None = None,
+    max_tolerable_interrupt: float = 0.15,
+) -> dict:
+    """Extension 1: interruption-aware, 1yr-vs-3yr-aware tier policy.
+
+    Improves on `recommend_tier` by (a) refusing spot when the GPU type's reclaim
+    rate is too high to checkpoint through, and (b) choosing the reserved *term*
+    from the workload's expected lifetime rather than always picking 3yr.
+
+    Returns {'tier', 'term', 'reason'}.
+    """
+    duty = max(0.0, hours_per_day) / 24.0
+    rate = interrupt_rate if interrupt_rate is not None else SPOT_INTERRUPT_RATE.get(gpu_type or "", 0.05)
+
+    # Spot only when interruptible AND the card is calm enough to ride out.
+    if interruptible and hours_per_day < 24:
+        if rate <= max_tolerable_interrupt:
+            return {"tier": "spot", "term": None,
+                    "reason": f"interruptible, {gpu_type or '?'} reclaim {rate:.0%}<= {max_tolerable_interrupt:.0%}"}
+        # Too flaky for spot; fall through to reserved/on-demand on duty cycle.
+
+    be_3yr = break_even_utilization(reserved_3yr_discount)   # ~0.55
+    be_1yr = break_even_utilization(reserved_1yr_discount)   # ~0.80
+    if duty >= be_3yr:
+        # 3yr pays whenever duty>=55% and gives the deepest discount, so it is the
+        # default. Drop to a 1yr term ONLY for an ephemeral job (short horizon) whose
+        # duty still clears the steeper 1yr break-even — avoids a 3-year lock-in on
+        # something that won't live that long.
+        if job_days < 7 and duty >= be_1yr:
+            return {"tier": "reserved", "term": "1yr", "reason": f"duty {duty:.0%} high but short-lived ({job_days}d)"}
+        return {"tier": "reserved", "term": "3yr", "reason": f"duty {duty:.0%}>=55%, steady"}
+    return {"tier": "on_demand", "term": None, "reason": f"spiky duty {duty:.0%}<55%"}
+
+
+def cache_is_worth_it(
+    avg_cache_reads: float,
+    write_cost_per_m: float,
+    base_price_per_m: float,
+    read_discount: float = 0.10,
+) -> bool:
+    """Extension 3: does prompt caching pay off given the reuse rate?
+
+    Writing a cache entry costs `write_cost_per_m` extra (per 1M input tokens, one
+    time). Each later read of that prefix saves (1 - read_discount) of the base
+    input price. Caching only wins once cumulative read savings beat the write cost.
+    """
+    per_read_saving = base_price_per_m * (1.0 - read_discount)
+    if per_read_saving <= 0:
+        return False
+    return avg_cache_reads * per_read_saving > write_cost_per_m
+
+
+def cache_break_even_reads(
+    write_cost_per_m: float,
+    base_price_per_m: float,
+    read_discount: float = 0.10,
+) -> float:
+    """Minimum number of re-reads of a cached prefix before caching pays off."""
+    per_read_saving = base_price_per_m * (1.0 - read_discount)
+    return write_cost_per_m / per_read_saving if per_read_saving > 0 else float("inf")
+
+
 def spot_checkpoint_cost(
     job_hours: float,
     spot_hr: float,
